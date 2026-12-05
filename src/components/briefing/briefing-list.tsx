@@ -11,9 +11,10 @@ interface BriefingRow {
 interface BriefingListProps {
   briefings: BriefingRow[]
   deliveryTime?: string  // "HH:MM" for empty state display
+  timezone?: string
 }
 
-export function BriefingList({ briefings, deliveryTime }: BriefingListProps) {
+export function BriefingList({ briefings, deliveryTime, timezone }: BriefingListProps) {
   if (briefings.length === 0) {
     return (
       <div className="py-12 text-center">
@@ -32,9 +33,12 @@ export function BriefingList({ briefings, deliveryTime }: BriefingListProps) {
       {briefings.map((b) => {
         const date = b.generatedAt
           ? new Intl.DateTimeFormat("en-GB", {
-              weekday: "long",
+              weekday: "short",
               day: "numeric",
-              month: "long",
+              month: "short",
+              hour: "2-digit",
+              minute: "2-digit",
+              ...(timezone ? { timeZone: timezone } : {}),
             }).format(b.generatedAt)
           : "Unknown date"
         const headline = extractBriefingHeadline(b.content)

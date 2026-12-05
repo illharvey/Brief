@@ -89,7 +89,7 @@ export default async function DashboardPage() {
       {/* Archive list — shown below the viewer always */}
       <div className="mt-12 pt-6 border-t border-steam">
         <h2 className="font-playfair font-semibold text-base text-espresso mb-4">Past briefings</h2>
-        <BriefingList briefings={recentBriefings} deliveryTime={deliveryTime} />
+        <BriefingList briefings={recentBriefings} deliveryTime={deliveryTime} timezone={timezone} />
       </div>
     </div>
   )

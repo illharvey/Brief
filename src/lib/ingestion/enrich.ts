@@ -2,7 +2,7 @@
 // Article body enrichment — fetches and stores full article text for null-body articles.
 // Uses Mozilla Readability to extract clean article text from HTML.
 
-import { and, eq, gte, isNull } from 'drizzle-orm'
+import { and, eq, gte, inArray, isNull } from 'drizzle-orm'
 import { db } from '@/lib/db/client'
 import { articles } from '@/lib/db/schema'
 import type { EnrichmentResult } from './types'
@@ -66,7 +66,46 @@ export async function enrichForUser(userId: string): Promise<EnrichmentResult> {
   return result
 }
 
-async function scrapeAndStore(articleId: string, url: string): Promise<boolean> {
+/**
+ * Enrich a specific set of articles by ID — only fetches articles that have no body yet.
+ * Returns a Map<articleId, body> for in-memory updating by the caller.
+ */
+export async function enrichArticlesByIds(articleIds: string[]): Promise<Map<string, string>> {
+  const bodyMap = new Map<string, string>()
+  if (articleIds.length === 0) return bodyMap
+
+  const rows = await db
+    .select({ id: articles.id, url: articles.url })
+    .from(articles)
+    .where(and(inArray(articles.id, articleIds), isNull(articles.body)))
+
+  if (rows.length === 0) return bodyMap
+
+  for (let i = 0; i < rows.length; i += CONCURRENCY) {
+    const batch = rows.slice(i, i + CONCURRENCY)
+    await Promise.allSettled(
+      batch.map(async (row) => {
+        const body = await scrapeBody(row.id, row.url)
+        if (body) bodyMap.set(row.id, body)
+      })
+    )
+  }
+
+  console.log(JSON.stringify({
+    event: 'enrichment_targeted_complete',
+    requested: articleIds.length,
+    toFetch: rows.length,
+    enriched: bodyMap.size,
+  }))
+
+  return bodyMap
+}
+
+/**
+ * Scrape an article URL and return the cleaned body text, or null if extraction fails.
+ * Also persists the body to the DB.
+ */
+async function scrapeBody(articleId: string, url: string): Promise<string | null> {
   let html: string
   try {
     html = await fetchWithTimeout(url, FETCH_TIMEOUT_MS)
@@ -74,7 +113,7 @@ async function scrapeAndStore(articleId: string, url: string): Promise<boolean> 
     console.log(
       JSON.stringify({ stage: 'enrichment', articleId, url, error: err instanceof Error ? err.message : String(err) }),
     )
-    throw err
+    return null
   }
 
   const { JSDOM, VirtualConsole } = await import('jsdom')
@@ -86,22 +125,24 @@ async function scrapeAndStore(articleId: string, url: string): Promise<boolean> 
 
   if (!parsed || !parsed.textContent) {
     console.log(JSON.stringify({ stage: 'enrichment', articleId, url, error: 'readability returned null' }))
-    return false
+    return null
   }
 
   const text = parsed.textContent.replace(/\s+/g, ' ').trim()
 
   if (text.length < MIN_BODY_CHARS) {
     console.log(JSON.stringify({ stage: 'enrichment', articleId, url, error: `body too short (${text.length} chars) — likely paywall stub` }))
-    return false
+    return null
   }
 
-  await db
-    .update(articles)
-    .set({ body: text.slice(0, MAX_BODY_CHARS) })
-    .where(eq(articles.id, articleId))
+  const body = text.slice(0, MAX_BODY_CHARS)
+  await db.update(articles).set({ body }).where(eq(articles.id, articleId))
+  return body
+}
 
-  return true
+async function scrapeAndStore(articleId: string, url: string): Promise<boolean> {
+  const body = await scrapeBody(articleId, url)
+  return body !== null
 }
 
 async function fetchWithTimeout(url: string, ms: number): Promise<string> {

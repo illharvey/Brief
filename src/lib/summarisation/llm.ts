@@ -44,17 +44,23 @@ function buildSourceSnapshot(article: ArticleRow): string {
   return truncate(raw)
 }
 
-const client = new OpenAI({
-  apiKey: process.env.OPENROUTER_API_KEY,
-  baseURL: 'https://openrouter.ai/api/v1',
-})
-
 export async function summariseArticle(
   article: ArticleRow
 ): Promise<{ summary: string; fromCache: boolean; sourceSnapshot: string }> {
-  if (!process.env.OPENROUTER_API_KEY) {
+  const apiKey = process.env.OPENROUTER_API_KEY
+  if (!apiKey) {
     throw new Error('OPENROUTER_API_KEY is not set — cannot call LLM')
   }
+
+  // Client created here — not at module level — so it always reads the live env var
+  const client = new OpenAI({
+    apiKey,
+    baseURL: 'https://openrouter.ai/api/v1',
+    defaultHeaders: {
+      'HTTP-Referer': 'https://brief-umber.vercel.app',
+      'X-Title': 'Brief',
+    },
+  })
 
   const normUrl = normaliseUrl(article.url)
 
@@ -68,18 +74,37 @@ export async function summariseArticle(
   const sourceSnapshot = buildSourceSnapshot(article)
 
   // 3. LLM call
+  const model = process.env.SUMMARISATION_MODEL ?? 'google/gemini-3.1-flash-lite-preview'
   const isTitleOnly = sourceSnapshot.trim() === article.title.trim()
   const userMessage = isTitleOnly
     ? `Title only — no article body available. Summarise only what the title explicitly states. Do not add any names, figures, dates, or details not present in the title.\n\nTitle: ${article.title}`
     : `Title: ${article.title}\n\n${sourceSnapshot}`
 
-  const response = await client.chat.completions.create({
-    model: process.env.SUMMARISATION_MODEL ?? 'google/gemini-flash-1.5',
-    messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: userMessage },
-    ],
-  })
+  let response
+  try {
+    response = await client.chat.completions.create({
+      model,
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: userMessage },
+      ],
+    })
+  } catch (err) {
+    const status = (err as { status?: number }).status
+    const errBody = (err as { error?: unknown }).error
+    console.error(JSON.stringify({
+      stage: 'llm_call_failed',
+      model,
+      articleUrl: article.url,
+      status,
+      errBody,
+      message: err instanceof Error ? err.message : String(err),
+    }))
+    // Re-throw with a message that includes the actual OpenRouter error details
+    const detail = errBody ? JSON.stringify(errBody) : (err instanceof Error ? err.message : String(err))
+    throw new Error(`OpenRouter error (model=${model}, status=${status}): ${detail}`)
+  }
+
   const summary = response.choices[0]?.message?.content?.trim() ?? ''
 
   // 4. Cache the result before returning

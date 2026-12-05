@@ -18,6 +18,7 @@ import { articles, briefings, briefingItems, userTopics } from '@/lib/db/schema'
 import { rankArticles } from './rank'
 import { summariseArticle } from './llm'
 import { assembleBriefing } from './assemble'
+import { enrichArticlesByIds } from '@/lib/ingestion/enrich'
 import type { ArticleRow, BriefingItem, BriefingResult } from './types'
 
 /**
@@ -56,7 +57,8 @@ export async function generateBriefingForUser(userId: string): Promise<BriefingR
     const keyword = topic.toLowerCase()
     const matched = recentArticles.filter(a =>
       a.title.toLowerCase().includes(keyword) ||
-      (a.description ?? '').toLowerCase().includes(keyword)
+      (a.description ?? '').toLowerCase().includes(keyword) ||
+      a.sourceName.toLowerCase().includes(keyword)
     )
     articlesByTopic.set(topic, matched)
   }
@@ -64,16 +66,31 @@ export async function generateBriefingForUser(userId: string): Promise<BriefingR
   // 5. Rank: cross-topic hit count first, recency tiebreaker, top 5 per topic
   const ranked = rankArticles(articlesByTopic)
 
+  // 5b. Enrich only the ranked articles (≤5 per topic) — not all ingested articles
+  const rankedIds = Array.from(new Set(
+    Array.from(ranked.values()).flatMap(arts => arts.map(a => a.id))
+  ))
+  const bodyMap = await enrichArticlesByIds(rankedIds)
+  // Merge enriched bodies into in-memory article objects
+  for (const topicArticles of ranked.values()) {
+    for (const a of topicArticles) {
+      const body = bodyMap.get(a.id)
+      if (body) a.body = body
+    }
+  }
+
   // 6. Summarise per topic with per-topic error isolation
   const allItems: BriefingItem[] = []
   const failedTopics: string[] = []
+  let firstLlmError: string | null = null
 
   for (const topic of topicNames) {
     const topicArticles = ranked.get(topic) ?? []
     if (topicArticles.length === 0) continue  // omit topic entirely if no articles
 
-    try {
-      for (const article of topicArticles) {
+    let topicSucceeded = false
+    for (const article of topicArticles) {
+      try {
         const { summary, fromCache, sourceSnapshot } = await summariseArticle(article)
         if (summary) {
           allItems.push({
@@ -86,25 +103,32 @@ export async function generateBriefingForUser(userId: string): Promise<BriefingR
             sourceUrl: article.sourceUrl ?? null,
             articleUrl: article.url,
           })
+          topicSucceeded = true
         }
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      console.error(
-        JSON.stringify({
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        if (!firstLlmError) firstLlmError = errMsg
+        console.error(JSON.stringify({
           stage: 'summarisation',
           userId,
           topic,
-          error: message,
+          articleId: article.id,
+          error: errMsg,
           timestamp: new Date().toISOString(),
-        })
-      )
+        }))
+      }
+    }
+    if (!topicSucceeded && topicArticles.length > 0) {
       failedTopics.push(topic)
     }
   }
 
   // 7. Assemble markdown briefing
-  const content = assembleBriefing(allItems, topicNames, failedTopics)
+  let content = assembleBriefing(allItems, topicNames, failedTopics)
+  // If everything failed, surface the actual LLM error so it's visible on the dashboard
+  if (allItems.length === 0 && firstLlmError) {
+    content = `> **LLM error** — ${firstLlmError}\n\n${content}`
+  }
   const partialFailure = failedTopics.length > 0
 
   // 8. Persist briefing to DB
